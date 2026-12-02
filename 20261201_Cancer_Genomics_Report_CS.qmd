@@ -1,0 +1,527 @@
+---
+title: "Cancer Genomics Report"
+subtitle: "Somatic variant calling, annotation, mutational signatures, copy number and structural variants"
+author: "Callie Sales"
+date: "2026-12-01"
+format:
+  pdf:
+    toc: true
+    number-sections: true
+    geometry: margin=2.2cm
+    fontsize: 10pt
+    include-in-header:
+      text: |
+        \usepackage{fvextra}
+        \DefineVerbatimEnvironment{Highlighting}{Verbatim}{breaklines,commandchars=\\\{\}}
+editor: visual
+---
+
+# Introduction
+
+In this report you will find the full analysis pipeline constructed from the Cancer Genomics practicals alongside information needed to reproduce it, including the data, software version, and code. Results will be discussed on a step by step basis, with a overview presented at the end of the report.
+
+The pipeline analyses sequences from a tumor cell to under which somatic mutations it carries, which ones are likely drivers of mutation, and which mutational processes produced them.
+
+# Methods
+
+## Pipeline overview
+
+Two tumour and matched normal pairs were analysed (Appendix A): the triple negative breast cancer cell line HCC1395 (whole exome, chr6 and chr17) and the head and neck squamous cell carcinoma AD2881 (whole genome). All jobs ran on the IBU cluster with SLURM; software versions are listed in Appendix B.
+
+All scripts are in the GitHub repository "insert github here". Scripts are grouped into numbered folders in pipeline order and numbered 01 to 21 in the order they are submitted. Each script writes to the output folder of the same name under `/data/users/ksales/cancer_genomics/output`.
+
+| Folder | Scripts | Step |
+|------------------------|------------------------|------------------------|
+| `01_qc` | 01 to 03 | Read quality control |
+| `02_alignment` | 04 | Alignment |
+| `03_preprocessing` | 05 | Sorting, duplicate marking, BQSR |
+| `04_bam_qc` | 06 | QC of the provided BAMs |
+| `05_variant_calling` | 07 to 10 | Somatic SNV and indel calling |
+| `06_annotation` | 11 to 13 | VEP annotation and prioritisation |
+| `07_signatures` | 14, 15 | Mutational signatures |
+| `08_simulation` | 16 | Signature simulation |
+| `09_prioritisation` | 17 | VEP prioritisation, HCC1395 and AD2881 |
+| `10_cnv_calling` | 18 | Copy number (CNVkit) |
+| `11_structural_variants` | 19 to 21 | Structural variants (Manta, Delly, IGV) |
+| `helpers` |  | Shared bash code and R scripts run locally |
+
+Every script starts with the same SLURM header (resources differ per step, see each section) and `set -euo pipefail`, so a job stops at the first failed command instead of continuing with missing files. Tumour and normal are processed as a two-task SLURM array where the same command applies to both samples:
+
+``` bash
+#!/bin/bash
+#SBATCH --partition=pibu_el8
+#SBATCH --account=class-407009-ws-2026
+#SBATCH --array=0-1                 # only for per-sample steps
+#SBATCH --output=/data/users/ksales/cancer_genomics/logs/<job>_%A_%a.out
+#SBATCH --error=/data/users/ksales/cancer_genomics/logs/<job>_%A_%a.err
+
+set -euo pipefail
+
+# Array of sample IDs
+samples=(
+    normal
+    tumor
+)
+sample=${samples[$SLURM_ARRAY_TASK_ID]}
+```
+
+The code below shows the commands of each script without the repeated header and path definitions. The full scripts are in the repository.
+
+## Read quality control (`01_qc`)
+
+Read quality, adapter content and duplication were checked before alignment, and adapters and low quality bases were trimmed. `01_fastqc.sh` (array, 4 CPUs, 8 GB, 1 h), `02_fastp.sh` (array, 4 CPUs, 8 GB, 2 h) and `03_multiqc.sh` (2 CPUs, 8 GB, 30 min) read `VAR_CALLING/fastq/{normal,tumor}.R{1,2}.fq.gz` and write to `output/01_qc/{fastqc,fastp,multiqc}`.
+
+``` bash
+# 01: FastQC on the raw paired-end reads of each sample
+fastqc \
+    "$INPUT_DIR"/${sample}.R1.fq.gz \
+    "$INPUT_DIR"/${sample}.R2.fq.gz \
+    -o "$OUTPUT_DIR"/${sample} \
+    -t $SLURM_CPUS_PER_TASK
+
+# 02: adapter and quality trimming with a QC report (HTML + JSON for MultiQC)
+fastp \
+    -i "$INPUT_DIR"/${sample}.R1.fq.gz \
+    -I "$INPUT_DIR"/${sample}.R2.fq.gz \
+    -o "$OUTPUT_DIR"/${sample}.trimmed.R1.fq.gz \
+    -O "$OUTPUT_DIR"/${sample}.trimmed.R2.fq.gz \
+    -h "$OUTPUT_DIR"/${sample}.fastp.html \
+    -j "$OUTPUT_DIR"/${sample}.fastp.json \
+    --thread $SLURM_CPUS_PER_TASK
+
+# 03: one report from every QC and metrics file in output/ (rerun after 05 and 06)
+multiqc "$INPUT_DIR" --ignore "$OUTPUT_DIR" \
+    --outdir "$OUTPUT_DIR" --filename multiqc_report.html --force
+```
+
+## Alignment (`02_alignment`)
+
+Reads were mapped to GRCh38 with bwa-mem2, adding the read groups GATK needs to tell samples apart. `04_bwa_align.sh` (array, 8 CPUs, 32 GB, 8 h) reads the raw FASTQs and `VAR_CALLING/bwa_idx/genome.fa` and writes `output/02_alignment/{normal,tumor}_aligned.bam`.
+
+``` bash
+# Align with bwa-mem2 (read groups needed for GATK) and stream into BAM
+bwa-mem2 mem -t ${SLURM_CPUS_PER_TASK} \
+    -R "@RG\tID:${sample}\tSM:${sample}\tLB:${sample}\tPL:ILLUMINA" \
+    ${REF} ${R1} ${R2} \
+    | samtools view -@ 2 -b -o ${OUTPUT_DIR}/${sample}_aligned.bam -
+
+# Check the BAM is intact
+samtools quickcheck ${OUTPUT_DIR}/${sample}_aligned.bam
+```
+
+## Preprocessing (`03_preprocessing`)
+
+Analysis-ready BAMs were produced following GATK Best Practices: coordinate sorting, marking PCR and optical duplicates (copies of one fragment that would inflate allele fractions), alignment metrics, and base quality score recalibration (BQSR) against known variant sites. `05_sort_markdup_bqsr.sh` (array, 8 CPUs, 24 GB, 8 h) chains its output names so each step reads the newest file: `aligned` → `sorted` → `marked` → `bqsr`.
+
+``` bash
+# Sort and index
+samtools sort -@ ${SLURM_CPUS_PER_TASK} -o ${BAM_DIR}/${sample}_sorted.bam ${INPUT_DIR}/${sample}_aligned.bam
+samtools index ${BAM_DIR}/${sample}_sorted.bam
+
+# Mark duplicates
+gatk MarkDuplicates -I ${BAM_DIR}/${sample}_sorted.bam -O ${BAM_DIR}/${sample}_marked.bam \
+    -M ${BAM_DIR}/${sample}_duplicate_metrics.txt --CREATE_INDEX true
+
+# Alignment metrics for MultiQC
+gatk CollectMultipleMetrics -R ${REF} -I ${BAM_DIR}/${sample}_marked.bam \
+    -O ${BAM_DIR}/${sample}_multiple_metrics
+
+# BQSR with dbSNP and Mills/1000G indels as known sites
+gatk BaseRecalibrator -R ${REF} -I ${BAM_DIR}/${sample}_marked.bam \
+    --known-sites ${DBSNP} --known-sites ${MILLS} -O ${BAM_DIR}/${sample}_recal.table
+gatk ApplyBQSR -R ${REF} -I ${BAM_DIR}/${sample}_marked.bam \
+    --bqsr-recal-file ${BAM_DIR}/${sample}_recal.table -O ${BAM_DIR}/${sample}_bqsr.bam
+```
+
+From variant calling onwards, the course's pre-processed BAMs (`VAR_CALLING/alignments/*.recal.bam`) were used so results are comparable across students. Steps 04 and 05 reproduce the preprocessing and contribute their metrics to the MultiQC report.
+
+## QC of the analysis-ready BAMs (`04_bam_qc`)
+
+The provided BAMs were checked for sorting, read groups and duplicate flags, and exome capture efficiency was measured. `06_bam_qc.sh` (array, 2 CPUs, 8 GB, 1 h) writes to `output/04_bam_qc`.
+
+``` bash
+samtools quickcheck -v ${BAM}
+samtools view -H ${BAM} > ${OUTPUT_DIR}/${sample}_header.txt
+samtools flagstat -@ ${SLURM_CPUS_PER_TASK} ${BAM} > ${OUTPUT_DIR}/${sample}_flagstat.txt
+samtools stats -@ ${SLURM_CPUS_PER_TASK} ${BAM} > ${OUTPUT_DIR}/${sample}_stats.txt
+
+# Exome capture metrics (on-target rate, coverage)
+gatk CollectHsMetrics -R ${REF} -I ${BAM} \
+    -O ${OUTPUT_DIR}/${sample}_hs_metrics.txt \
+    --BAIT_INTERVALS ${INTERVALS} --TARGET_INTERVALS ${INTERVALS}
+```
+
+## Somatic variant calling (`05_variant_calling`)
+
+Somatic SNVs and indels were called by comparing tumour with its matched normal using Mutect2. The germline resource (gnomAD allele frequencies) and the panel of normals remove inherited variants and recurrent artefacts, and FilterMutectCalls then removes low confidence calls. `07_mutect2.sh` (4 CPUs, 32 GB, 3 h) and `08_filter_pass.sh` (2 CPUs, 12 GB, 1 h) produce the PASS call set; `09_filter_summary.sh` summarises filter reasons and `10_read_support.sh` extracts read level evidence.
+
+``` bash
+# 07: Mutect2, tumour vs matched normal over the exome intervals
+gatk --java-options "-Xmx24g" Mutect2 \
+    -R ${REF} -L ${INTERVALS} \
+    -I ${TUMOR} -I ${NORMAL} -normal normal \
+    --germline-resource ${GNOMAD} \
+    --panel-of-normals ${PON} \
+    -O ${OUTPUT_DIR}/somatic.vcf.gz
+
+# 08: filter, then keep only PASS calls
+gatk --java-options "-Xmx8g" FilterMutectCalls -R ${REF} -V ${RAW_VCF} -O ${FILTERED_VCF}
+bcftools view --apply-filters PASS --output-type z --output ${PASS_VCF} ${FILTERED_VCF}
+bcftools index --tbi ${PASS_VCF}
+
+# 09: why calls were filtered, and SNV/indel split among PASS calls
+bcftools query -f '%FILTER\n' ${INPUT} | tr ';' '\n' | sort | uniq -c | sort -k1,1nr
+bcftools view -H -f PASS -v snps ${INPUT} | wc -l
+bcftools view -H -f PASS -v indels ${INPUT} | wc -l
+
+# 10: read support (depth, alt reads, VAF) for every PASS call
+bcftools query -f '%CHROM\t%POS\t%REF\t%ALT\t%INFO/TLOD[\t%DP\t%AD\t%AF]\n' ${PASS_VCF}
+# plus samtools mpileup and IGV slices around the TP53 candidate (chr17:7675088)
+```
+
+## Annotation and prioritisation, HCC1395 (`06_annotation`)
+
+PASS variants were annotated with Ensembl VEP (gene, consequence, impact, SIFT, PolyPhen, gnomAD frequencies) and ClinVar significance, then filtered for likely functional variants. `11_vep_clinvar.sh` (4 CPUs, 16 GB, 2 h) runs VEP; `12_prioritise_variants.sh` filters and summarises; `13_vep_table.sh` writes a tidy table that is plotted locally with `04_vep_plots.R`.
+
+``` bash
+# 11: VEP offline from the Ensembl cache, all annotations, ClinVar via --custom
+apptainer exec --bind /data ${VEP_DIR}/vep.sif vep \
+    --dir ${VEP_DIR}/vep_data --cache --offline \
+    --species homo_sapiens --assembly GRCh38 --format vcf \
+    --input_file ${INPUT} --output_file ${OUTPUT_DIR}/somatic_PASS_vep_clinvar.txt \
+    --fork ${SLURM_CPUS_PER_TASK} --everything --pick \
+    --custom ${CLINVAR},ClinVar,vcf,exact,0,CLNSIG,CLNREVSTAT,CLNDN
+
+# 12: keep HIGH/MODERATE impact, predicted damaging, or ClinVar (likely) pathogenic
+# ("athogenic" matches both Pathogenic and Likely_pathogenic)
+apptainer exec --bind /data ${VEP_DIR}/vep.sif filter_vep \
+    -i ${ANNOTATED} -o ${FILTERED} --force_overwrite \
+    --filter "(IMPACT is HIGH or IMPACT is MODERATE) or (SIFT match deleterious or PolyPhen match probably_damaging) or (ClinVar_CLNSIG match athogenic)"
+# then one row per variant (gene, consequence, impact, SIFT, PolyPhen, gnomAD, ClinVar,
+# known cancer gene flag) and summary counts with awk
+
+# 13: tidy table of the annotations for plotting locally (04_vep_plots.R)
+```
+
+## Mutational signatures (`07_signatures`)
+
+Mutational signatures were analysed in R with MutationalPatterns on the nine course samples (`sample_01` to `sample_09`, GRCh37/hg19 VCFs), following the Mutational Signatures guide. `mutational_signatures.R` reads the VCFs, keeps SNVs, takes the trinucleotide context from `BSgenome.Hsapiens.UCSC.hg19`, and builds the 6 channel spectra and the 96 channel mutation matrix (pyrimidine convention, purine reference bases reverse complemented). `02_signature_fitting.R` then extracts signatures de novo with NMF, compares them with COSMIC, fits each sample to the COSMIC reference signatures, and checks the fits for overfitting.
+
+``` r
+# mutational_signatures.R: 9 VCFs to a 96 channel matrix
+grl <- read_vcfs_as_granges(vcf_files, sample_names, "BSgenome.Hsapiens.UCSC.hg19",
+                            type = "snv", predefined_dbs_mbs = TRUE)
+type_occ <- mut_type_occurrences(grl, ref_genome)       # 6 channels
+mut_mat <- mut_matrix(vcf_list = grl, ref_genome = ref_genome)   # 96 x 9
+
+# 02_signature_fitting.R: de novo extraction (rank chosen from the cophenetic correlation)
+estimate <- nmf(mut_mat + 0.0001, rank = 2:5, method = "brunet", nrun = 10, seed = 123456)
+nmf_res <- extract_signatures(mut_mat, rank = chosen_rank, nrun = 50)
+cos_sim_matrix(nmf_res$signatures, cosmic)                # closest COSMIC signature
+
+# Fit to COSMIC v3.2 (GRCh37): all signatures, and a strict fit that drops signatures
+# that barely improve the reconstruction (limits overfitting)
+cosmic <- get_known_signatures(muttype = "snv", source = "COSMIC", genome = "GRCh37")
+rownames(cosmic) <- rownames(mut_mat)     # this version returns no row names
+fit_all <- fit_to_signatures(mut_mat, cosmic)
+fit_strict <- fit_to_signatures_strict(mut_mat, cosmic, max_delta = 0.004)$fit_res
+
+# Overfitting checks per sample (guide section 6): number of signatures, exposures below 5%,
+# cosine similarity between original and reconstructed profile, top exposures
+diag(cos_sim_matrix(mut_mat, fit_strict$reconstructed))
+```
+
+As a cross-check on the cluster, the HCC1395 PASS SNVs were also converted to SBS6 and SBS96 counts in bash. `14_check_reference.sh` confirms the VCF matches the reference build, and `15_sbs_profiles.sh` fetches each trinucleotide with `samtools faidx` and counts the channels with awk (`helpers/sbs_counts.sh`).
+
+``` bash
+# 14: compare each VCF REF base with the reference
+samtools faidx -r ${OUTPUT_DIR}/check_regions.txt ${ref} > ${OUTPUT_DIR}/check_bases.fa
+
+# 15: trinucleotide context and SBS6 / SBS96 counts
+bash ${SCRIPT_DIR}/sbs_counts.sh ${VCF} ${REF} ${OUTPUT_DIR}/HCC1395 HCC1395
+```
+
+## Signature simulation (`08_simulation`)
+
+Signature fitting was tested on data with a known answer (guide section 7). COSMIC SBS1, SBS7c, SBS5 and SBS13 profiles (GRCh38) were exported locally with `00_export_cosmic.R` and copied to the cluster. `16_simulate_cosmic.sh` (12 array tasks; 2 CPUs, 8 GB, 1.5 h) simulates four mixes, SBS1 + SBS7c at 90:10, 70:30 and 50:50, and the flat SBS5 with the distinctive SBS13 at 50:50, each at 100, 500 and 1000 mutations. `03_simulation_evaluation.R` fits each simulated profile to COSMIC and compares the fitted weights with the true mix.
+
+``` bash
+N_SITES=200000; SEED=42
+# task = mix * 3 + count: 4 mixes x (100, 500, 1000 mutations)
+
+# 1. random exonic positions, written as pos-1..pos+1 regions (weighted by region length)
+# 2. trinucleotide context of each position with samtools faidx
+# 3. COSMIC profiles normalised and mixed by the chosen weights
+# 4. draw N_MUT channels from the mixed profile, place each on a random site with the
+#    matching pyrimidine context, write REF/ALT on the forward strand, no duplicate sites
+# 5. write simulated.vcf, truth.tsv and the SBS96 counts (sbs_counts.sh)
+```
+
+``` r
+# 03_simulation_evaluation.R, for each run
+fit_strict <- fit_to_signatures_strict(mut, cosmic, max_delta = 0.004)$fit_res$contribution
+# error = share of mutations assigned to the wrong signatures: sum(|fitted - true|) / 2
+```
+
+## VEP prioritisation, HCC1395 and AD2881 (`09_prioritisation`)
+
+The same annotation and a stricter prioritisation were applied to both tumours: variants rare in the population and predicted damaging were kept, and known cancer genes flagged. `17_vep_hcc1395_ad2881.sh` (array over HCC1395 and AD2881; 4 CPUs, 32 GB, 2 h) writes to `output/09_prioritisation`.
+
+``` bash
+# Keep PASS variants
+zcat -f ${VCF} | awk -F'\t' '/^#/ || $7 == "PASS"' > ${PASS_VCF}
+
+# VEP (Ensembl 116) with ClinVar, as in step 11
+apptainer exec --bind /data ${VEP_SIF} vep --dir ${VEP_DIR}/vep_data --cache --offline \
+    --assembly GRCh38 --format vcf --input_file ${PASS_VCF} --output_file ${ANNOTATED} \
+    --fork ${SLURM_CPUS_PER_TASK} --everything --pick \
+    --custom ${VEP_DIR}/vep_data/clinvar/clinvar.vcf.gz,ClinVar,vcf,exact,0,CLNSIG,CLNREVSTAT,CLNDN
+
+# Rare: gnomAD exome and genome AF < 1% or absent
+RARE="(gnomADe_AF < 0.01 or not gnomADe_AF) and (gnomADg_AF < 0.01 or not gnomADg_AF)"
+# Damaging: as in step 12
+DAMAGING="(IMPACT is HIGH or IMPACT is MODERATE) or (SIFT match deleterious or PolyPhen match probably_damaging) or (ClinVar_CLNSIG match athogenic)"
+
+filter_vep -i ${ANNOTATED} -o ${sample}_rare.txt --filter "${RARE}"
+filter_vep -i ${ANNOTATED} -o ${sample}_damaging.txt --filter "${DAMAGING}"
+filter_vep -i ${ANNOTATED} -o ${sample}_prioritised.txt --filter "${RARE}" --filter "${DAMAGING}"
+
+# Prioritised genes that are on the course cancer gene list
+cut -f1 ${VEP_DIR}/cancerGeneList.txt | sort -u | comm -12 ${sample}_prioritised_genes.txt -
+```
+
+## Copy number (`10_cnv_calling`)
+
+Gains and losses of DNA were identified from read depth. The course provides CNVkit results for HCC1395 (tumour vs normal, hybrid capture, target and off-target bins); `18_cnvkit_results.sh` (1 CPU, 2 GB, 15 min) unpacks them, extracts segments with a called copy number other than 2, and lists the genes they contain.
+
+``` bash
+# Unpack the precomputed CNVkit results (skip macOS ._ metadata files)
+tar -xzf ${CNVKIT_TAR} -C ${OUTPUT_DIR} --exclude='._*' --warning=no-unknown-keyword
+
+# Segments whose called copy number is not 2, labelled by type
+awk -F'\t' 'NR == 1 { for (i = 1; i <= NF; i++) col[$i] = i; next }
+    $col["cn"] != 2 { status = ($col["cn"] < 2) ? "loss" : "gain"
+                      if ($col["cn"] == 0) status = "deep loss"
+                      if ($col["cn"] >= 5) status = "amplification"
+                      print $col["chromosome"], $col["start"], $col["end"], $col["log2"], $col["cn"], status }' \
+    ${OUTPUT_DIR}/cnvkit/tumor.rg.md.call.cns
+
+# Genes inside those segments, and Mb at each copy number per chromosome
+```
+
+## Structural variants (`11_structural_variants`)
+
+Rearrangements (deletions, duplications, inversions, insertions, translocations) in AD2881 were called from discordant read pairs and split reads with two callers, Manta (`19_mantaray.sh`; 8 CPUs, 48 GB, 6 h) and Delly (`20_dellyjelly.sh`; 6 CPUs, 48 GB, 6 h). One call was then inspected by eye in IGV using reads extracted around its breakpoints (`21_igv_sv_slices.sh`; 20 min).
+
+``` bash
+# 19: Manta, tumour/normal (run folder must be new)
+rm -rf ${RUN_DIR}
+apptainer exec --bind /data ${CONTAINER} configManta.py \
+    --normalBam ${NORMAL} --tumorBam ${TUMOR} --referenceFasta ${REF} --runDir ${RUN_DIR}
+apptainer exec --bind /data ${CONTAINER} python2 ${RUN_DIR}/runWorkflow.py \
+    -m local -j ${SLURM_CPUS_PER_TASK} -g 45
+
+# 20: Delly short-read SV calling on both samples, then somatic filtering
+export OMP_NUM_THREADS=2   # one thread per sample
+printf "%s\ttumor\n%s\tcontrol\n" ${TUMOR_SM} ${NORMAL_SM} > ${SAMPLES_TSV}   # SM tags from BAM headers
+apptainer exec --bind /data ${CONTAINER} delly sr -g ${REF} -o ${RAW_BCF} ${TUMOR} ${NORMAL}
+apptainer exec --bind /data ${CONTAINER} delly filter -f somatic -s ${SAMPLES_TSV} \
+    -o ${SOMATIC_BCF} ${RAW_BCF}
+
+# 21: breakpoints of one SV, reads ±1 kb around each, for IGV
+read -r CHR1 POS1 CHR2 POS2 SVTYPE < <(bcftools query -i "ID=\"${SV_ID}\"" \
+    -f '%CHROM\t%POS\t%INFO/CHR2\t%INFO/END\t%INFO/SVTYPE\n' ${SOMATIC_BCF}) || true
+samtools view -M -bh ${TUMOR} ${REGION1} ${REGION2} | samtools sort -o AD2881_${SV_ID}.bam
+samtools view -M -bh ${NORMAL} ${REGION1} ${REGION2} | samtools sort -o AD2882_${SV_ID}.bam
+```
+
+# Results
+
+## Read quality and alignment
+
+Both samples sequenced well (Table 1). The tumour had 7.96 million read pairs and the normal 6.11 million, with reads of 100 bp, 47% GC and no FastQC module failing. After fastp, 92.1% (normal) and 91.3% (tumour) of bases were Q30 or above. fastp kept 100% of reads and found no adapter content, so trimming changed little.
+
+| Metric                                      | Normal        | Tumour        |
+|---------------------------------------------|---------------|---------------|
+| Read pairs                                  | 6,114,032     | 7,956,823     |
+| Bases ≥ Q30 after fastp                     | 92.1%         | 91.3%         |
+| Duplication, own alignment (MarkDuplicates) | 10.6%         | 10.8%         |
+| Median insert size                          | 242 bp        | 239 bp        |
+| Mapped, provided BAM                        | 99.43%        | 99.45%        |
+| Properly paired, provided BAM               | 98.30%        | 98.43%        |
+| Duplicates flagged, provided BAM            | 11.0%         | 11.2%         |
+| Mean / median target coverage               | 84.3× / 72×   | 114.9× / 95×  |
+| Target bases ≥ 20× / ≥ 50×                  | 87.7% / 68.3% | 91.2% / 77.8% |
+| Bases off bait                              | 10.1%         | 9.1%          |
+| Fold enrichment                             | 22.1          | 22.8          |
+
+: Table 1. Read and alignment quality for HCC1395 normal and tumour.
+
+Aligning the reads ourselves gave about 11% duplicates, in line with the provided BAMs. Inserts had a median of about 240 bp in forward/reverse orientation. The provided BAMs are coordinate sorted, contain chr6 and chr17 only, and carry read groups, MarkDuplicates and ApplyBQSR in their headers. Exome capture was efficient: about 90% of bases fell on or near the baits, and only 1.2% of targets had no coverage. The tumour was sequenced about 35% deeper than the normal.
+
+## Somatic variants in HCC1395
+
+-   FilterMutectCalls evaluated 467 candidate variants, of which **133 (28%) passed** all filters, matching the course guide.
+-   The PASS calls are 121 SNVs, 10 indels and 2 other (multi-nucleotide) variants.
+-   The most frequent filter flags were `normal_artifact` (211 calls), `weak_evidence` (141) and `strand_bias` (138), followed by `panel_of_normals` (76), `clustered_events` (63), `haplotype` (53) and `slippage` (46). Only 23 calls were flagged `germline`. A call can carry several flags.
+-   The TP53 missense variant chr17:7675088 C\>T (ClinVar 12374) is supported by 86 of 87 tumour reads (VAF 0.98, TLOD 303) and 1 of 65 normal reads.
+-   Tumour VAFs of PASS calls averaged 0.49 and spread across the whole range, with 18 calls above 0.9 and none between 0.8 and 0.9.
+
+## Functional annotation and prioritisation
+
+Of the 133 PASS variants, 44 passed the damaging filter (HIGH or MODERATE impact, SIFT deleterious, PolyPhen probably damaging, or ClinVar pathogenic), in 42 genes. Most were missense (32), with 3 stop gained, 3 inframe deletions, 2 frameshifts, 3 splice site variants and 1 protein altering variant; 8 had HIGH and 36 MODERATE impact. Only 4 were in ClinVar: 1 pathogenic (TP53), 2 of uncertain significance and 1 likely benign.
+
+Across all 133 PASS variants (Figure 1), 93 lie on chr6 and 40 on chr17. Most are non-coding or silent: 38 intronic, 20 synonymous, 14 in UTRs and 8 up or downstream of genes, so 64 have MODIFIER and 25 LOW impact. The 121 SNVs are accompanied by 9 deletions, 1 insertion and 2 substitutions.
+
+![Consequences of the 133 PASS variants in HCC1395, coloured by VEP impact.](figures/vep_consequences_by_impact.pdf){#fig-vep width="80%"}
+
+| Step | HCC1395 (WES, chr6 + chr17) | AD2881 (WGS) |
+|------------------------|------------------------|------------------------|
+| PASS variants | 133 | 4,878 |
+| Rare (gnomAD \< 1%) | 105 | 4,453 |
+| Damaging | 44 | 21 |
+| Prioritised (rare and damaging) | 42 | 21 |
+| Known cancer genes | ARID1B, POLH, TP53 | CDKN2A, FGFR1, RNF213, TERT, TP53 |
+
+: Table 2. Variant prioritisation in both tumours.
+
+-   In HCC1395, 42 of the 44 damaging variants are also rare. In AD2881 all 21 are.
+-   AD2881 has 37 times more PASS variants than HCC1395, about 1.6 per Mb across the genome, but fewer damaging ones, because most variants in a whole genome fall outside coding sequence.
+-   **\[TO FILL: top 3 prioritised variants and the reasoning\]**
+-   **\[TO FILL: gene missing from the chr6/chr17 list given the tumour type, slide 8\]**
+
+## Mutational signatures
+
+The nine course samples carry between 52 and 329 SNVs (Table 3). Their spectra fall into clear groups: samples 02, 03 and 05 are over 80% C\>T, samples 04 and 09 are dominated by C\>A (52% and 58%), and samples 06, 07 and 08 have a large C\>G component (21 to 43%).
+
+| Sample | SNVs | Dominant classes | Strict fit (top exposures) | Signatures all / strict | Cosine (strict) | Likely aetiology |
+|-----------|-----------|-----------|-----------|-----------|-----------|-----------|
+| sample_01 | 145 | C\>T 68%, T\>C 16% | SBS15 58%, SBS87 17%, SBS1 13% | 14 / 4 | 0.965 | Mismatch repair deficiency |
+| sample_02 | 240 | C\>T 85% | SBS7b 69%, SBS7a 31% | 17 / 2 | 0.976 | UV light |
+| sample_03 | 329 | C\>T 81% | SBS7a 45%, SBS7b 32%, SBS31 14% | 12 / 4 | 0.990 | UV light, platinum chemotherapy |
+| sample_04 | 121 | C\>A 52%, C\>T 19% | SBS4 54%, SBS42 11%, SBS39 11% | 17 / 7 | 0.878 | Tobacco smoking |
+| sample_05 | 244 | C\>T 85% | SBS7b 61%, SBS7a 39% | 10 / 2 | 0.983 | UV light |
+| sample_06 | 70 | C\>T 44%, C\>G 43% | SBS13 58%, SBS2 32%, SBS10b 10% | 10 / 3 | 0.957 | APOBEC |
+| sample_07 | 66 | C\>G 32%, C\>T 27% | SBS3 64%, SBS13 24%, SBS2 12% | 20 / 3 | 0.866 | Homologous recombination deficiency, APOBEC |
+| sample_08 | 52 | C\>T 60%, C\>G 21% | SBS2 48%, SBS30 27%, SBS13 26% | 14 / 3 | 0.946 | APOBEC |
+| sample_09 | 92 | C\>A 58% | SBS29 53%, SBS39 21%, SBS4 11% | 15 / 5 | 0.764 | Tobacco chewing |
+
+: Table 3. Mutational spectra and COSMIC v3.2 fits of the nine course samples.
+
+Fitting with all COSMIC signatures used 10 to 20 signatures per sample, of which 5 to 15 contributed less than 5% of the mutations each. The strict fit kept 2 to 7 signatures per sample while lowering the cosine similarity by at most 0.02 (Figure 2), so most of the extra signatures in the full fit were absorbing noise. Six samples are reconstructed with a cosine similarity above 0.94. Samples 04, 07 and 09 fit less well (0.88, 0.87 and 0.76).
+
+![Relative contribution of COSMIC signatures in the strict fit.](figures/cosmic_contribution_strict.pdf){#fig-cosmic width="85%"}
+
+The NMF rank survey (`figures/nmf_rank_estimate.pdf`) favours four de novo signatures: at rank 4 the cophenetic correlation is 0.998 (0.97 at rank 3), the explained variance reaches 0.97 and the residual sum of squares levels off. The four extracted signatures correspond to the groups found by fitting (Table 4, Figure 3).
+
+| De novo signature | Closest COSMIC signature | Cosine | Main samples |
+|----|----|----|----|
+| A | SBS7b (UV light) | 0.93 | 02, 03, 05 |
+| B | SBS2 (APOBEC) | 0.71 | 06, 08, half of 07 |
+| C | SBS15 (mismatch repair deficiency) | 0.91 | 01 |
+| D | SBS4 (tobacco smoking) | 0.82 | 04, 09, half of 07 |
+
+: Table 4. De novo signatures (NMF, rank 4) and their closest COSMIC match.
+
+![Relative contribution of the four de novo signatures to each sample.](figures/denovo_contribution.pdf){#fig-denovo width="80%"}
+
+In the HCC1395 cross-check on the cluster, all 121 SNVs matched the hg38 reference base (100%), confirming the build. C\>T (54, 45%) and C\>G (28, 23%) dominate, followed by C\>A (17), T\>C (14), T\>A (5) and T\>G (3).
+
+## Signature simulation
+
+All simulated profiles closely matched the profile expected from their mix (cosine 0.92 to 0.999), improving with the number of mutations. Table 5 gives the share of mutations the strict fit assigned to the wrong signatures.
+
+| Mix                 | 100 mutations | 500 mutations | 1000 mutations |
+|---------------------|---------------|---------------|----------------|
+| SBS1 + SBS7c, 50:50 | 0.04          | 0.02          | 0.02           |
+| SBS1 + SBS7c, 70:30 | 0.04          | 0.11          | 0.05           |
+| SBS1 + SBS7c, 90:10 | 0.09          | 0.10          | 0.10           |
+| SBS5 + SBS13, 50:50 | 0.58          | 0.03          | 0.003          |
+
+: Table 5. Strict fit error (share of mutations misassigned) by mix and number of mutations.
+
+-   **Balanced mixes of distinctive signatures are recovered well.** SBS1 and SBS7c at 50:50 were within 4% of the truth at every size.
+-   **Minor signatures are lost by the strict fit.** At 90:10, the strict fit assigned all mutations to SBS1 at 500 and 1000 mutations, dropping the 10% SBS7c. The full fit kept it (7 to 8%) but added a false SBS87 at 14%.
+-   **Similar signatures are confused.** At 70:30 with 500 mutations, 11% of mutations were assigned to SBS15, which like SBS1 consists mainly of C\>T changes at CpG sites.
+-   **Flat signatures need many mutations.** With 100 mutations, SBS5 was not detected at all and four false signatures appeared (error 0.58). With 500 and 1000 mutations the strict fit recovered SBS5 almost exactly (47% and 50%), while the full fit spread it across other signatures (15% and 30%).
+
+![Strict fit error against the number of simulated mutations for each mix.](figures/simulation_error.pdf){#fig-sim width="70%"}
+
+## Copy number
+
+CNVkit divided chr6 and chr17 into 29 segments, of which 17 differ from two copies: 7 losses, 3 deep losses (copy number 0), 6 gains and 1 amplification (copy number 5), covering 1,703 genes (Table 6).
+
+| Chromosome | CN 0    | CN 1    | CN 2    | CN 3    | CN 5   |
+|------------|---------|---------|---------|---------|--------|
+| chr6       | 16.3 Mb | 21.4 Mb | 63.5 Mb | 66.9 Mb | 1.8 Mb |
+| chr17      |         | 48.1 Mb | 18.9 Mb | 16.0 Mb |        |
+
+: Table 6. Megabases of each chromosome at each called copy number.
+
+-   chr6 is highly rearranged. Its short arm is mostly gained (copy number 3 from 0.1 to 29.0 Mb and 33.3 to 46.6 Mb), interrupted by a loss from 29.1 to 33.3 Mb.
+-   chr6 has three deep losses at 84.2 to 88.8 Mb, 90.2 to 98.3 Mb and 101.9 to 105.4 Mb (log2 down to −14, essentially no reads), and a focal amplification at 71.3 to 73.1 Mb (log2 1.15).
+-   chr17 has lost one copy over most of its length (19.0 to 67.2 Mb) and gained one at the end of the long arm (67.2 to 83.2 Mb). The segment containing TP53 (7.7 Mb) is called at two copies.
+-   The deep losses remove 43 genes, including HACE1, MAP3K7, EPHA7, LIN28B, GRIK2, CNR1, MMS22L, ORC3 and ZNF292. The amplification contains KCNQ5, RIMS1 and the microRNAs MIR30A and MIR30C2.
+
+![CNVkit log2 copy ratios (points) and segments (lines) for HCC1395 tumour vs normal.](input/from_cluster/10_cnv_calling/cnvkit/tumor.rg.md-scatter.png){#fig-cnv width="90%"}
+
+## Structural variants in AD2881
+
+| Caller | Somatic calls | PASS | PASS by type         |
+|--------|---------------|------|----------------------|
+| Manta  | 82            | 17   | 14 BND, 2 DUP, 1 DEL |
+| Delly  | 10            | 8    | 4 DEL, 2 INV, 2 BND  |
+
+: Table 7. Somatic structural variants in AD2881.
+
+-   Manta reports each translocation as two breakend (BND) records, one per side, so its 14 PASS BND records correspond to about 7 rearrangements.
+-   Manta finds many more candidates than Delly, but most fail its filters. After filtering, the callers report similar numbers of events but differ in type: Manta mostly translocations, Delly mostly deletions and inversions.
+-   Overlap between callers: **\[TO FILL\]**.
+-   IGV check of **\[TO FILL: SV ID, e.g. INV00046615, chr9\]**: **\[TO FILL: split and discordant reads present in tumour, absent in normal?\]**
+
+# Discussion
+
+Sequencing quality was high for both HCC1395 samples, with over 99% of reads mapped, about 11% duplicates and mean target coverage of 84× (normal) and 115× (tumour). This depth is sufficient to call somatic variants down to allele fractions of about 10%. Mutect2 reported 133 high confidence somatic variants on chr6 and chr17. Most rejected calls were flagged as normal artefacts, weak evidence or strand bias rather than germline, showing that the matched normal and the artefact filters remove most false positives.
+
+The strongest driver candidate is the pathogenic TP53 missense variant chr17:7675088 C\>T. TP53 encodes the p53 tumour suppressor, which halts the cell cycle or triggers apoptosis after DNA damage, and it is mutated in most triple negative breast cancers. The variant is present in 98% of tumour reads, so essentially no wild type TP53 remains, yet CNVkit calls this part of chr17 at two copies. Together these suggest copy neutral loss of heterozygosity: the wild type allele was lost and the mutant allele duplicated. Total copy number alone cannot detect this, so it would need confirming with allele frequencies at heterozygous SNPs, for example with FACETS. The 18 PASS variants with a VAF above 0.9, TP53 among them, suggest that loss of heterozygosity affects other regions too.
+
+The other two cancer gene hits are on chr6. ARID1B encodes a subunit of the SWI/SNF chromatin remodelling complex, a tumour suppressor family frequently mutated across cancers. POLH encodes DNA polymerase eta, which copies DNA past certain lesions; its loss could change how damage is tolerated and which mutations accumulate. **\[TO FILL: whether these are likely drivers or passengers, from their impact, SIFT/PolyPhen and VAF\]**
+
+The copy number profile shows extensive rearrangement of chr6, with three homozygous deletions, a focal amplification and alternating gains and losses, and loss of one copy of most of chr17. The 4.2 Mb loss on chr6 between 29.1 and 33.3 Mb overlaps the MHC region, which contains the HLA genes. Losing one HLA haplotype is a known way for tumours to reduce antigen presentation and escape the immune system, although confirming it would need allele specific analysis. The three homozygous deletions remove both copies of 43 genes, among them HACE1, an E3 ubiquitin ligase described as a tumour suppressor, and MAP3K7. Complete loss of such genes can drive tumour growth in the same way as an inactivating point mutation.
+
+Signature fitting assigned each of the nine course samples to a recognisable mutational process. Samples 02, 03 and 05 carry the UV light signatures SBS7a and SBS7b, consistent with skin cancers such as melanoma, and sample 03 also shows SBS31, linked to platinum chemotherapy. Sample 04 is dominated by the tobacco smoking signature SBS4 and sample 09 by SBS29, associated with chewing tobacco. Sample 01 shows SBS15, a signature of defective mismatch repair. Samples 06 and 08 are dominated by the APOBEC signatures SBS2 and SBS13, and sample 07 by SBS3, the signature of defective homologous recombination, as seen in BRCA1 or BRCA2 deficient tumours.
+
+The overfitting checks and the simulation define how far these assignments can be trusted. The full fit used up to 20 signatures per sample, most at very low exposures, while the strict fit explained the profiles almost as well with 2 to 7. The strict fit is therefore preferred, but the simulation shows its two weaknesses: it can drop a genuine minor signature (SBS7c at 10%), and with about 100 mutations it misses flat signatures such as SBS5 and adds false ones. Samples 06, 07, 08 and 09 have fewer than 100 SNVs, so their main signatures are likely right, but minor exposures such as SBS10b in sample 06, and any flat signatures, should be treated with caution. Several small exposures are biologically questionable: SBS87, linked to thiopurine treatment, in sample 01; SBS42, linked to occupational haloalkane exposure, and SBS24, linked to aflatoxin, in sample 04. The poorer reconstructions of samples 04, 07 and 09 (cosine 0.76 to 0.88) suggest part of their mutations are not well explained by COSMIC at these counts.
+
+HCC1395 itself has a similar spectrum to the APOBEC samples. C\>T and C\>G changes make up 68% of its 121 SNVs, a pattern typical of APOBEC cytidine deaminase activity (SBS2 and SBS13), which is common in breast cancer. With 121 SNVs on two chromosomes, the simulation suggests that the dominant signature could be identified but minor or flat signatures could not.
+
+AD2881 carries 4,878 somatic variants across the whole genome, about 1.6 per Mb. **\[TO FILL: whether this fits the expected mutation burden of head and neck squamous cell carcinoma\]** Its prioritised genes include TP53 and CDKN2A, the two genes most commonly inactivated in HPV negative head and neck cancer, as well as TERT, FGFR1 and RNF213. Only 21 of its variants are predicted damaging, because the large majority lie outside coding sequence. Manta and Delly both find a small number of somatic rearrangements after filtering, but they disagree on type, so only events found by both callers or confirmed in IGV should be considered reliable.
+
+Several limitations apply. HCC1395 was analysed on two chromosomes of an exome, so its mutation count and copy number profile describe a small fraction of the genome. The low number of SNVs makes signature fitting uncertain, which the simulation quantifies. HCC1395 is a long-term cell line, so some mutations may have arisen in culture rather than in the patient. The copy number results were precomputed by the course and give total copy number only, so allele specific events such as the suspected loss of heterozygosity at TP53 are not resolved. The structural variant calls rely on short reads, which struggle with repetitive breakpoints.
+
+# Appendix {.appendix .unnumbered}
+
+## A. Data {.unnumbered}
+
+| Dataset | Description |   |
+|------------------------|------------------------|------------------------|
+| HCC1395 / HCC1395 BL | Triple negative breast cancer cell line and matched normal (B lymphoblastoid) from the same patient; whole exome sequencing, reads from chr6 and chr17 only |  |
+| AD2881 / AD2882 | Head and neck squamous cell carcinoma (tongue) and matched normal; whole genome sequencing, processed with GATK Best Practices | `/data/courses/cancergenomics/2026` |
+| Reference | GRCh38 (hg38): `ref_genome.fa` (chr6 and chr17) for HCC1395, `Homo_sapiens_assembly38.fasta` for AD2881 | `VAR_CALLING/reference`, `2026/references` |
+
+## B. Software and versions {.unnumbered}
+
+| Tool | Version | Source |
+|------------------------|------------------------|------------------------|
+| FastQC | 0.11.9 | module `FastQC/0.11.9-Java-11` |
+| fastp | 0.23.4 | module `fastp/0.23.4-GCC-10.3.0` |
+| MultiQC | 1.11 | module `MultiQC/1.11-foss-2021a` |
+| bwa-mem2 | 2.2.1 | module `BWA-MEM2/2.2.1-GCC-10.3.0` |
+| SAMtools | 1.13 | module `SAMtools/1.13-GCC-10.3.0` |
+| BCFtools | 1.12 | module `BCFtools/1.12-GCC-10.3.0` |
+| GATK | 4.2.6.1 | module `GATK/4.2.6.1-GCCcore-10.3.0-Java-11` |
+| Ensembl VEP | 116.3 (Ensembl 116 cache) | container `2026/VEP/vep.sif` |
+| CNVkit | course precomputed results | `VAR_CALLING/resources/CNVkit_data/cnvkit.tar.gz` |
+| Manta | 1.6.0 | container `2026/containers/manta_1.6.0.sif` |
+| Delly | 2.8.2 (HTSlib 1.21) | container `2026/containers/delly.sif` |
+| R / MutationalPatterns / ggplot2 | **\[TO FILL: versions, from `sessionInfo()`\]** | run locally |

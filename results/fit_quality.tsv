@@ -1,0 +1,10 @@
+sample	snvs	signatures_all	signatures_strict	low_exposures_all	cosine_all	cosine_strict	top_strict
+sample_01	145	14	4	8	0.969	0.965	SBS15 58%, SBS87 17%, SBS1 13%
+sample_02	240	17	2	15	0.981	0.976	SBS7b 69%, SBS7a 31%
+sample_03	329	12	4	7	0.992	0.99	SBS7a 45%, SBS7b 32%, SBS31 14%
+sample_04	121	17	7	12	0.882	0.878	SBS4 54%, SBS42 11%, SBS39 11%
+sample_05	244	10	2	5	0.988	0.983	SBS7b 61%, SBS7a 39%
+sample_06	70	10	3	6	0.96	0.957	SBS13 58%, SBS2 32%, SBS10b 10%
+sample_07	66	20	3	13	0.886	0.866	SBS3 64%, SBS13 24%, SBS2 12%
+sample_08	52	14	3	9	0.95	0.946	SBS2 48%, SBS30 27%, SBS13 26%
+sample_09	92	15	5	12	0.767	0.764	SBS29 53%, SBS39 21%, SBS4 11%
