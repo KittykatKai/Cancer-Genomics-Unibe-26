@@ -1,0 +1,145 @@
+---
+title: "Cancer Genomics Report (Dr Chouvardas): draft sections"
+format: pdf
+editor: visual
+---
+
+Sections moved out of the Kirchner report, to build on once the remaining practicals are finished.
+
+# Methods
+
+## VEP prioritisation, HCC1395 and AD2881 (`09_prioritisation`)
+
+The same annotation and a stricter prioritisation were applied to both tumours: variants rare in the population and predicted damaging were kept, and known cancer genes flagged. `17_vep_hcc1395_ad2881.sh` (array over HCC1395 and AD2881; 4 CPUs, 32 GB, 2 h) writes to `output/09_prioritisation`.
+
+``` bash
+
+# Keep PASS variants
+zcat -f ${VCF} | awk -F'\t' '/^#/ || $7 == "PASS"' > ${PASS_VCF}
+
+# VEP (Ensembl 116) with ClinVar, as in step 11
+apptainer exec --bind /data ${VEP_SIF} vep --dir ${VEP_DIR}/vep_data --cache --offline \
+    --assembly GRCh38 --format vcf --input_file ${PASS_VCF} --output_file ${ANNOTATED} \
+    --fork ${SLURM_CPUS_PER_TASK} --everything --pick \
+    --custom ${VEP_DIR}/vep_data/clinvar/clinvar.vcf.gz,ClinVar,vcf,exact,0,CLNSIG,CLNREVSTAT,CLNDN
+
+# Rare: gnomAD exome and genome AF < 1% or absent
+RARE="(gnomADe_AF < 0.01 or not gnomADe_AF) and (gnomADg_AF < 0.01 or not gnomADg_AF)"
+
+# Damaging: as in step 12
+DAMAGING="(IMPACT is HIGH or IMPACT is MODERATE) or (SIFT match deleterious or PolyPhen match probably_damaging) or (ClinVar_CLNSIG match athogenic)"
+
+filter_vep -i ${ANNOTATED} -o ${sample}_rare.txt --filter "${RARE}"
+filter_vep -i ${ANNOTATED} -o ${sample}_damaging.txt --filter "${DAMAGING}"
+filter_vep -i ${ANNOTATED} -o ${sample}_prioritised.txt --filter "${RARE}" --filter "${DAMAGING}"
+
+# Prioritised genes that are on the course cancer gene list
+cut -f1 ${VEP_DIR}/cancerGeneList.txt | sort -u | comm -12 ${sample}_prioritised_genes.txt -
+```
+
+## Copy number (`10_cnv_calling`)
+
+Gains and losses of DNA were identified from read depth. The course provides CNVkit results for HCC1395 (tumour vs normal, hybrid capture, target and off-target bins); `18_cnvkit_results.sh` (1 CPU, 2 GB, 15 min) unpacks them, extracts segments with a called copy number other than 2, and lists the genes they contain.
+
+``` bash
+
+# Unpack the precomputed CNVkit results (skip macOS ._ metadata files)
+tar -xzf ${CNVKIT_TAR} -C ${OUTPUT_DIR} --exclude='._*' --warning=no-unknown-keyword
+
+# Segments whose called copy number is not 2, labelled by type
+awk -F'\t' 'NR == 1 { for (i = 1; i <= NF; i++) col[$i] = i; next }
+    $col["cn"] != 2 { status = ($col["cn"] < 2) ? "loss" : "gain"
+                      if ($col["cn"] == 0) status = "deep loss"
+                      if ($col["cn"] >= 5) status = "amplification"
+                      print $col["chromosome"], $col["start"], $col["end"], $col["log2"], $col["cn"], status }' \
+    ${OUTPUT_DIR}/cnvkit/tumor.rg.md.call.cns
+
+# Genes inside those segments, and Mb at each copy number per chromosome
+```
+
+## Structural variants (`11_structural_variants`)
+
+Rearrangements (deletions, duplications, inversions, insertions, translocations) in AD2881 were called from discordant read pairs and split reads with two callers, Manta (`19_mantaray.sh`; 8 CPUs, 48 GB, 6 h) and Delly (`20_dellyjelly.sh`; 6 CPUs, 48 GB, 6 h). One call was then inspected by eye in IGV using reads extracted around its breakpoints (`21_igv_sv_slices.sh`; 20 min).
+
+``` bash
+# 19: Manta, tumour/normal (run folder must be new)
+rm -rf ${RUN_DIR}
+apptainer exec --bind /data ${CONTAINER} configManta.py \
+    --normalBam ${NORMAL} --tumorBam ${TUMOR} --referenceFasta ${REF} --runDir ${RUN_DIR}
+apptainer exec --bind /data ${CONTAINER} python2 ${RUN_DIR}/runWorkflow.py \
+    -m local -j ${SLURM_CPUS_PER_TASK} -g 45
+
+# 20: Delly short-read SV calling on both samples, then somatic filtering
+export OMP_NUM_THREADS=2   # one thread per sample
+printf "%s\ttumor\n%s\tcontrol\n" ${TUMOR_SM} ${NORMAL_SM} > ${SAMPLES_TSV}   # SM tags from BAM headers
+apptainer exec --bind /data ${CONTAINER} delly sr -g ${REF} -o ${RAW_BCF} ${TUMOR} ${NORMAL}
+apptainer exec --bind /data ${CONTAINER} delly filter -f somatic -s ${SAMPLES_TSV} \
+    -o ${SOMATIC_BCF} ${RAW_BCF}
+
+# 21: breakpoints of one SV, reads ±1 kb around each, for IGV
+read -r CHR1 POS1 CHR2 POS2 SVTYPE < <(bcftools query -i "ID=\"${SV_ID}\"" \
+    -f '%CHROM\t%POS\t%INFO/CHR2\t%INFO/END\t%INFO/SVTYPE\n' ${SOMATIC_BCF}) || true
+samtools view -M -bh ${TUMOR} ${REGION1} ${REGION2} | samtools sort -o AD2881_${SV_ID}.bam
+samtools view -M -bh ${NORMAL} ${REGION1} ${REGION2} | samtools sort -o AD2882_${SV_ID}.bam
+```
+
+# Results
+
+## VEP prioritisation, HCC1395 and AD2881
+
+| Step | HCC1395 (WES, chr6 + chr17) | AD2881 (WGS) |
+|----|----|----|
+| PASS variants | 133 | 4,878 |
+| Rare (gnomAD \< 1%) | 105 | 4,453 |
+| Damaging | 44 | 21 |
+| Prioritised (rare and damaging) | 42 | 21 |
+| Known cancer genes | ARID1B, POLH, TP53 | CDKN2A, FGFR1, RNF213, TERT, TP53 |
+
+: Table 2. Variant prioritisation in both tumours.
+
+-   In HCC1395, 42 of the 44 damaging variants are also rare. In AD2881 all 21 are.
+-   AD2881 has 37 times more PASS variants than HCC1395, about 1.6 per Mb across the genome, but fewer damaging ones, because most variants in a whole genome fall outside coding sequence.
+-   **\[TO FILL: top 3 prioritised variants and the reasoning\]**
+-   **\[TO FILL: gene missing from the chr6/chr17 list given the tumour type, slide 8\]**
+
+## Copy number
+
+CNVkit divided chr6 and chr17 into 29 segments, of which 17 differ from two copies: 7 losses, 3 deep losses (copy number 0), 6 gains and 1 amplification (copy number 5), covering 1,703 genes (Table 6).
+
+| Chromosome | CN 0    | CN 1    | CN 2    | CN 3    | CN 5   |
+|------------|---------|---------|---------|---------|--------|
+| chr6       | 16.3 Mb | 21.4 Mb | 63.5 Mb | 66.9 Mb | 1.8 Mb |
+| chr17      |         | 48.1 Mb | 18.9 Mb | 16.0 Mb |        |
+
+: Table 6. Megabases of each chromosome at each called copy number.
+
+-   chr6 is highly rearranged. Its short arm is mostly gained (copy number 3 from 0.1 to 29.0 Mb and 33.3 to 46.6 Mb), interrupted by a loss from 29.1 to 33.3 Mb.
+-   chr6 has three deep losses at 84.2 to 88.8 Mb, 90.2 to 98.3 Mb and 101.9 to 105.4 Mb (log2 down to −14, essentially no reads), and a focal amplification at 71.3 to 73.1 Mb (log2 1.15).
+-   chr17 has lost one copy over most of its length (19.0 to 67.2 Mb) and gained one at the end of the long arm (67.2 to 83.2 Mb). The segment containing TP53 (7.7 Mb) is called at two copies.
+-   The deep losses remove 43 genes, including HACE1, MAP3K7, EPHA7, LIN28B, GRIK2, CNR1, MMS22L, ORC3 and ZNF292. The amplification contains KCNQ5, RIMS1 and the microRNAs MIR30A and MIR30C2.
+
+![CNVkit log2 copy ratios (points) and segments (lines) for HCC1395 tumour vs normal.](input/from_cluster/10_cnv_calling/cnvkit/tumor.rg.md-scatter.png){#fig-cnv width="90%"}
+
+## Structural variants in AD2881
+
+| Caller | Somatic calls | PASS | PASS by type         |
+|--------|---------------|------|----------------------|
+| Manta  | 82            | 17   | 14 BND, 2 DUP, 1 DEL |
+| Delly  | 10            | 8    | 4 DEL, 2 INV, 2 BND  |
+
+: Table 7. Somatic structural variants in AD2881.
+
+-   Manta reports each translocation as two breakend (BND) records, one per side, so its 14 PASS BND records correspond to about 7 rearrangements.
+-   Manta finds many more candidates than Delly, but most fail its filters. After filtering, the callers report similar numbers of events but differ in type: Manta mostly translocations, Delly mostly deletions and inversions.
+-   Overlap between callers: **\[TO FILL\]**.
+-   Validation of the Delly inversion **INV00046615**, a 1.95 Mb inversion on chr9 between 83,888,038 and 85,841,988 (PASS, imprecise). It is supported by 9 discordant read pairs in the AD2881 tumour, against 9 reference pairs, and by none of the 5 pairs in the AD2882 normal. There is no split-read support, so the breakpoints are only approximate, and the supporting reads have a median mapping quality of 35. **\[TO FILL: what IGV shows at chr9:83,887,038-83,889,038 and chr9:85,840,988-85,842,988, e.g. same-orientation pairs in the tumour only\]**
+
+# Discussion
+
+TP53 loss of heterozygosity: the TP53 variant chr17:7675088 C\>T is present in 98% of HCC1395 tumour reads, yet CNVkit calls this part of chr17 at two copies. Together these suggest copy neutral loss of heterozygosity: the wild type allele was lost and the mutant allele duplicated. Total copy number alone cannot detect this, so it would need confirming with allele frequencies at heterozygous SNPs, for example with FACETS.
+
+The copy number profile shows extensive rearrangement of chr6, with three homozygous deletions, a focal amplification and alternating gains and losses, and loss of one copy of most of chr17. The 4.2 Mb loss on chr6 between 29.1 and 33.3 Mb overlaps the MHC region, which contains the HLA genes. Losing one HLA haplotype is a known way for tumours to reduce antigen presentation and escape the immune system, although confirming it would need allele specific analysis. The three homozygous deletions remove both copies of 43 genes, among them HACE1, an E3 ubiquitin ligase described as a tumour suppressor, and MAP3K7. Complete loss of such genes can drive tumour growth in the same way as an inactivating point mutation.
+
+AD2881 carries 4,878 somatic variants across the whole genome, about 1.6 per Mb. **\[TO FILL: whether this fits the expected mutation burden of head and neck squamous cell carcinoma\]** Its prioritised genes include TP53 and CDKN2A, the two genes most commonly inactivated in HPV negative head and neck cancer, as well as TERT, FGFR1 and RNF213. Only 21 of its variants are predicted damaging, because the large majority lie outside coding sequence. Manta and Delly both find a small number of somatic rearrangements after filtering, but they disagree on type, so only events found by both callers or confirmed in IGV should be considered reliable. The chr9 inversion INV00046615 illustrates this: its support comes from 9 discordant pairs in the tumour and none in the normal, roughly half the pairs at the site, consistent with a heterozygous event present in most tumour cells. However, it lacks split reads, so its exact breakpoints are unknown, and the normal has only 5 pairs there, which makes its absence in the normal less certain.
+
+Limitations: the copy number results were precomputed by the course and give total copy number only, so allele specific events such as the suspected loss of heterozygosity at TP53 are not resolved. The structural variant calls rely on short reads, which struggle with repetitive breakpoints.

@@ -1,6 +1,6 @@
 # Export COSMIC SBS profiles for the simulation on the cluster (guide 7.2, steps 4 and 5)
-# Writes two-column files (channel, probability) to cosmic/, one per signature.
-# Copy the cosmic/ folder to /data/users/ksales/cancer_genomics/data/cosmic on the cluster.
+# Writes two-column files (channel, probability) to input/cosmic/, one per signature.
+# Copy the input/cosmic/ folder to /data/users/ksales/cancer_genomics/data/cosmic on the cluster.
 
 library(MutationalPatterns)
 
@@ -17,12 +17,12 @@ rownames(cosmic) <- paste0(rep(rep(bases, each = 4), 6), "[", rep(subs, each = 1
 
 signatures <- c("SBS1", "SBS7c", "SBS5", "SBS13")
 
-dir.create("cosmic", showWarnings = FALSE)
+dir.create("input/cosmic", showWarnings = FALSE, recursive = TRUE)
 for (sig in signatures) {
   write.table(data.frame(channel = rownames(cosmic), probability = cosmic[, sig]),
-              file.path("cosmic", paste0(sig, ".txt")),
+              file.path("input/cosmic", paste0(sig, ".txt")),
               sep = "\t", quote = FALSE, row.names = FALSE, col.names = FALSE)
 }
 
-list.files("cosmic")
-head(read.delim("cosmic/SBS1.txt", header = FALSE))
+list.files("input/cosmic")
+head(read.delim("input/cosmic/SBS1.txt", header = FALSE))

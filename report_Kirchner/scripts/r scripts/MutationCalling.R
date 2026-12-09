@@ -19,7 +19,7 @@ ref_genome <- "BSgenome.Hsapiens.UCSC.hg19"
 library(ref_genome, character.only = TRUE)
 
 #Load SNVs
-vcf_dir <- "/Users/kaifrances/Cancergaynomics/input"
+vcf_dir <- "input"
 
 vcf_files <- list.files(vcf_dir,
                         pattern = "\\.vcf(\\.gz)?$",

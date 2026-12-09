@@ -17,7 +17,7 @@ library(ref_genome, character.only = TRUE)
 
 # Point to the course data, not the package example data.
 # If you copied the files to your own machine, change this path.
-vcf_dir <- "/data/courses/cancergenomics/2026/mutational_signatures/input"
+vcf_dir <- "input"   # course VCFs, copied into report_Kirchner/input
 
 vcf_files <- list.files(vcf_dir,
                         pattern = "\\.vcf(\\.gz)?$",
